@@ -1,0 +1,208 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Webhook delivery service with retries and DLQ
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Timeout: 10
+    MemorySize: 128
+    Tracing: Active
+  Api:
+    TracingEnabled: true
+
+Resources:
+  SubscriptionsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: Subscriptions
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: customerId
+          AttributeType: S
+        - AttributeName: eventType
+          AttributeType: S
+      KeySchema:
+        - AttributeName: customerId
+          KeyType: HASH
+        - AttributeName: eventType
+          KeyType: RANGE
+
+  EventsTable:
+    Type: AWS::Serverless::SimpleTable
+    Properties:
+      TableName: Events
+      PrimaryKey:
+        Name: eventId
+        Type: String
+
+  DeliveryDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: webhook-delivery-dlq
+
+  DeliveryQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: webhook-delivery-queue
+      VisibilityTimeout: 30
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeliveryDLQ.Arn
+        maxReceiveCount: 5
+
+  CreateSubscriptionFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/create_subscription/
+      Handler: app.lambda_handler
+      Environment:
+        Variables:
+          SUBSCRIPTIONS_TABLE: !Ref SubscriptionsTable
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SubscriptionsTable
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            Path: /subscriptions
+            Method: post
+
+  TriggerEventFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/trigger_event/
+      Handler: app.lambda_handler
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+          SUBSCRIPTIONS_TABLE: !Ref SubscriptionsTable
+          DELIVERY_QUEUE_URL: !Ref DeliveryQueue
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref EventsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref SubscriptionsTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt DeliveryQueue.QueueName
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            Path: /events
+            Method: post
+
+  DeliveryWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/delivery_worker/
+      Handler: app.lambda_handler
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref EventsTable
+      Events:
+        SQSTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt DeliveryQueue.Arn
+            BatchSize: 1
+
+  GetStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/get_status/
+      Handler: app.lambda_handler
+      Environment:
+        Variables:
+          EVENTS_TABLE: !Ref EventsTable
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref EventsTable
+      Events:
+        Api:
+          Type: Api
+          Properties:
+            Path: /events/{eventId}
+            Method: get
+
+  WebhookDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: webhook-service-dashboard
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric", "x": 0, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Invocations by function",
+                "metrics": [
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${CreateSubscriptionFunction}"],
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${TriggerEventFunction}"],
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${DeliveryWorkerFunction}"],
+                  ["AWS/Lambda", "Invocations", "FunctionName", "${GetStatusFunction}"]
+                ],
+                "period": 60, "stat": "Sum", "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 0, "width": 12, "height": 6,
+              "properties": {
+                "title": "Errors by function",
+                "metrics": [
+                  ["AWS/Lambda", "Errors", "FunctionName", "${CreateSubscriptionFunction}"],
+                  ["AWS/Lambda", "Errors", "FunctionName", "${TriggerEventFunction}"],
+                  ["AWS/Lambda", "Errors", "FunctionName", "${DeliveryWorkerFunction}"],
+                  ["AWS/Lambda", "Errors", "FunctionName", "${GetStatusFunction}"]
+                ],
+                "period": 60, "stat": "Sum", "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "metric", "x": 0, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Delivery worker duration (ms)",
+                "metrics": [
+                  ["AWS/Lambda", "Duration", "FunctionName", "${DeliveryWorkerFunction}"]
+                ],
+                "period": 60, "stat": "Average", "region": "${AWS::Region}"
+              }
+            },
+            {
+              "type": "metric", "x": 12, "y": 6, "width": 12, "height": 6,
+              "properties": {
+                "title": "Queue depth (pending vs failed)",
+                "metrics": [
+                  ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${DeliveryQueue.QueueName}", {"label": "In-flight queue"}],
+                  ["AWS/SQS", "ApproximateNumberOfMessagesVisible", "QueueName", "${DeliveryDLQ.QueueName}", {"label": "Dead letter queue"}]
+                ],
+                "period": 60, "stat": "Average", "region": "${AWS::Region}"
+              }
+            }
+          ]
+        }
+
+  DLQAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: webhook-dlq-has-messages
+      AlarmDescription: Fires when any webhook lands in the dead letter queue
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DeliveryDLQ.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApiUrl:
+    Description: Base URL for the API
+    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod"
